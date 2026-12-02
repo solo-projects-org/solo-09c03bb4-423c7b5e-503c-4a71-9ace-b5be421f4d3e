@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}请求被退回{% endblock %}
+{% block content %}
+<h1>请求被退回</h1>
+<section class="panel error">
+  <p>{{ message }}</p>
+  <p class="muted"><a href="{{ url_for('main.index') }}">返回台账</a>，仍可照常查数。</p>
+</section>
+{% endblock %}

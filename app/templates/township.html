@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block title %}{{ data.township.name }} · 地类转移面积{% endblock %}
+{% block content %}
+<h1>{{ data.township.name }} · 地类转移面积</h1>
+<p class="muted">
+  <a href="{{ url_for('main.index') }}">返回台账</a> ·
+  本次取数基于同一已提交状态版本 <strong id="version">{{ data.version }}</strong> ·
+  每格 {{ cell_area }} 平方米
+</p>
+
+<section class="panel">
+  <h2>图幅合计</h2>
+  <table>
+    <thead><tr><th>图幅</th><th>行×列</th><th>方格</th><th>缺测 A</th><th>缺测 B</th><th>两期皆空</th></tr></thead>
+    <tbody>
+      {% for s in data.sheets %}
+      <tr><td>{{ s.name }}</td><td>{{ s.rows }}×{{ s.cols }}</td><td>{{ s.cells }}</td>
+        <td>{{ s.miss_a }}</td><td>{{ s.miss_b }}</td><td>{{ s.miss_both }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="panel">
+  <h2>缺测面积（任一期留空的格）</h2>
+  <table>
+    <thead><tr><th>口径</th><th>方格数</th><th>面积（m²）</th></tr></thead>
+    <tbody>
+      <tr><td>任一期留空（A∪B，不重复计两期皆空格）</td>
+        <td>{{ data.missing.any_cells }}</td><td>{{ data.missing.any_area_m2 }}</td></tr>
+      <tr><td>仅 A 期留空（含两期皆空）</td>
+        <td>{{ data.missing.miss_a }}</td><td>{{ data.missing.a_area_m2 }}</td></tr>
+      <tr><td>仅 B 期留空（含两期皆空）</td>
+        <td>{{ data.missing.miss_b }}</td><td>{{ data.missing.b_area_m2 }}</td></tr>
+      <tr><td>两期皆空</td>
+        <td>{{ data.missing.both_cells }}</td><td>{{ data.missing.both_area_m2 }}</td></tr>
+    </tbody>
+  </table>
+  <p class="muted">两期皆有代码的格共 {{ data.pair_cells }} 格，
+    {{ data.pair_area_m2 }} m²，参与下方转移矩阵。</p>
+</section>
+
+<section class="panel">
+  <h2>转移面积矩阵（格数 / 平方米）</h2>
+  {% if data.transitions %}
+  <div class="scroll">
+  <table class="matrix">
+    <thead>
+      <tr><th>A 期 \ B 期</th>
+        {% for b in data.matrix.classes_b %}<th>{{ b }}</th>{% endfor %}
+        <th>合计</th></tr>
+    </thead>
+    <tbody>
+      {% for row in data.matrix.rows %}
+      <tr>
+        <th>{{ row.class_a }}</th>
+        {% for cells in row.cells %}
+        <td>{{ cells }}<small>{{ cells * cell_area }}</small></td>
+        {% endfor %}
+        <td>{{ row.total }}<small>{{ row.total * cell_area }}</small></td>
+      </tr>
+      {% endfor %}
+      <tr class="total-row">
+        <th>合计</th>
+        {% for cells in data.matrix.totals %}
+        <td>{{ cells }}<small>{{ cells * cell_area }}</small></td>
+        {% endfor %}
+        <td>{{ data.matrix.grand }}<small>{{ data.matrix.grand * cell_area }}</small></td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3>逐对明细</h3>
+  <table>
+    <thead><tr><th>A 期地类</th><th>B 期地类</th><th>方格数</th><th>面积（m²）</th></tr></thead>
+    <tbody>
+      {% for t in data.transitions %}
+      <tr><td>{{ t.class_a }}</td><td>{{ t.class_b }}</td><td>{{ t.cells }}</td><td>{{ t.area_m2 }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">该乡镇尚无两期皆有代码的方格。</p>
+  {% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,130 @@
+{% extends "base.html" %}
+{% block title %}耕地转移核算台账{% endblock %}
+{% block content %}
+<h1>耕地转移核算台账</h1>
+
+{% if error %}
+<section class="panel error" aria-live="assertive">
+  <h2>本次变更未生效</h2>
+  <p>{{ error }}</p>
+  {% if details %}
+  <ul>{% for item in details %}<li>{{ item }}</li>{% endfor %}</ul>
+  {% endif %}
+  <p class="muted">已生效的数据保持不变，可继续查询。</p>
+</section>
+{% endif %}
+
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% for category, message in messages %}
+  <section class="panel flashed {{ category }}" aria-live="polite">{{ message }}</section>
+  {% endfor %}
+{% endwith %}
+
+<section class="panel">
+  <p>当前已提交状态版本：<strong id="version">{{ state.version }}</strong>。
+  面积按每格 {{ cell_area }} 平方米计。</p>
+</section>
+
+<section class="panel" id="townships">
+  <h2>按乡镇查各地类转移面积</h2>
+  {% if state.townships %}
+  <table>
+    <thead><tr><th>乡镇</th><th>已生效图幅</th><th>方格数</th><th>面积（m²）</th><th></th></tr></thead>
+    <tbody>
+      {% for t in state.townships %}
+      <tr>
+        <td>{{ t.name }}</td>
+        <td>{{ t.sheets }}</td>
+        <td>{{ t.cells }}</td>
+        <td>{{ t.cells * cell_area }}</td>
+        <td><a href="{{ url_for('main.township_detail', township_id=t.id) }}">查转移面积</a>
+            · <a href="{{ url_for('main.api_transitions', township_id=t.id) }}">JSON</a></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">尚无已生效的图幅。先按下方样例录入对照，再上传图幅。</p>
+  {% endif %}
+</section>
+
+<section class="panel" id="sheet-form">
+  <h2>上传/换图（单张图幅）</h2>
+  <p class="muted">
+    每行一格、逗号分隔；留空的格表示该期缺测。两期必须行数与列数一致。
+    与同乡镇同名图幅已存在时，只替换该图幅的两期汇总，同乡镇其他图幅不受影响。
+    只读取本图幅的两期原图；是否可生效按提交时的对照核验。
+  </p>
+  <p class="muted">
+    样例文件：<a href="{{ url_for('main.sample', filename='sheet_hexi_a.csv') }}">A 期</a> ·
+    <a href="{{ url_for('main.sample', filename='sheet_hexi_b.csv') }}">B 期</a> ·
+    <a href="{{ url_for('main.sample', filename='mapping.csv') }}">对照</a> ·
+    <a href="{{ url_for('main.sample', filename='README.txt') }}">说明</a>
+  </p>
+  <form method="post" action="{{ url_for('main.upload_sheet') }}" enctype="multipart/form-data">
+    <label>乡镇 <input name="township" value="河西乡" required maxlength="80"></label>
+    <label>图幅名称 <input name="name" value="HX-01" required maxlength="80"></label>
+    <label>A 期图幅 CSV <input type="file" name="file_a" accept=".csv,text/csv" required></label>
+    <label>B 期图幅 CSV <input type="file" name="file_b" accept=".csv,text/csv" required></label>
+    <button type="submit">提交图幅</button>
+  </form>
+</section>
+
+<section class="panel" id="mapping-form">
+  <h2>录入/修改各期代码与统一地类对照</h2>
+  <p class="muted">
+    每行 <code>期,代码,统一地类</code>，期别为 A 或 B。地类留空表示删除该条对照；
+    删除仍有已入库方格使用的代码会被整批退回。修改对照只读写仓中的汇总，不读取原图。
+  </p>
+  <p class="muted">
+    样例对照：<a href="{{ url_for('main.sample', filename='mapping.csv') }}">mapping.csv</a>
+  </p>
+  <form method="post" action="{{ url_for('main.edit_mapping') }}" enctype="multipart/form-data">
+    <label>对照文本<textarea name="mapping_text" rows="6" placeholder="A,0101,耕地&#10;B,0201,建设用地"></textarea></label>
+    <label>或上传对照 CSV <input type="file" name="mapping_file" accept=".csv,text/csv"></label>
+    <button type="submit">提交对照</button>
+  </form>
+</section>
+
+<section class="panel">
+  <h2>已生效的图幅</h2>
+  {% if state.sheets %}
+  <table>
+    <thead><tr><th>乡镇</th><th>图幅</th><th>行×列</th><th>方格</th>
+      <th>缺测 A</th><th>缺测 B</th><th>两期皆空</th><th>生效时间</th></tr></thead>
+    <tbody>
+      {% for s in state.sheets %}
+      <tr>
+        <td>{{ s.township }}</td>
+        <td>{{ s.name }}</td>
+        <td>{{ s.rows }}×{{ s.cols }}</td>
+        <td>{{ s.cells }}</td>
+        <td>{{ s.miss_a }}</td>
+        <td>{{ s.miss_b }}</td>
+        <td>{{ s.miss_both }}</td>
+        <td>{{ s.updated_at }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">还没有已生效的图幅。</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>当前生效的代码对照</h2>
+  {% if state.mapping %}
+  <table>
+    <thead><tr><th>期别</th><th>代码</th><th>统一地类</th></tr></thead>
+    <tbody>
+      {% for m in state.mapping %}
+      <tr><td>{{ m.period }}</td><td>{{ m.code }}</td><td>{{ m.land_class }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">还没有生效的对照。</p>
+  {% endif %}
+</section>
+{% endblock %}

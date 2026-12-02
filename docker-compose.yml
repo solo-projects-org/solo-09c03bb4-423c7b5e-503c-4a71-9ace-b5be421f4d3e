@@ -1,0 +1,16 @@
+services:
+  web:
+    build: .
+    container_name: land-ledger
+    ports:
+      - "8000:8000"
+    environment:
+      LEDGER_DB: /data/ledger.sqlite3
+      SAMPLE_DIR: /app/samples
+      MAX_SHEET_CELLS: "2000000"
+    volumes:
+      - ledger-data:/data
+    restart: unless-stopped
+
+volumes:
+  ledger-data:
