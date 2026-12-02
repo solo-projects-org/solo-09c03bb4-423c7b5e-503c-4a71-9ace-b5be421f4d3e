@@ -1,9 +1,25 @@
 """Domain logic: parsing, validation, atomic sheet replacement, mapping edits.
 
-All writes go through ``db.write_tx`` (BEGIN IMMEDIATE): a change is validated
-against the committed state that exists when it acquires the write lock, and
-either fully commits or fully rolls back.  All reads go through ``db.read_tx``
-so a page/API response sees one committed snapshot.
+Every committed sheet keeps an exact, compact copy of its aligned A/B grids in
+``sheet_cells`` — one row per cell, with the raw code or NULL for 留空 — plus a
+``sheet_codes`` index of every non-empty code by period.  Both are written in
+the same transaction as the ``summary_pairs`` aggregate.
+
+Validation rules:
+
+* Applying or re-checking a sheet (换图 / 核对旧图) requires every non-empty
+  code *of that sheet* to have a mapping in the same period — including codes
+  whose opposite-period cell is 留空 and therefore never reach summary_pairs.
+* Deleting a mapping (删对照) is validated only against the committed
+  database.  A code may be deleted when no committed sheet uses it in that
+  period; if any sheet still uses it (or its code in that period was never
+  checked), the whole batch is rolled back and the user is shown the
+  township + sheet names.
+* 换图 and 删对照 each validate against the committed state at the moment they
+  acquire the write lock.
+
+All writes go through ``db.write_tx`` (BEGIN IMMEDIATE) and all reads through
+``db.read_tx`` so a response sees one committed snapshot.
 """
 
 from __future__ import annotations
@@ -22,7 +38,6 @@ PERIODS = ("A", "B")
 CELL_AREA_M2 = 100
 CODE_MAX_LEN = 64
 NAME_MAX_LEN = 80
-
 
 class ChangeRejected(Exception):
     """The submitted change was refused; nothing was committed."""
@@ -115,6 +130,19 @@ def check_sizes(grid_a: Grid, grid_b: Grid) -> None:
         )
 
 
+def code_inventory(grid_a: Grid, grid_b: Grid) -> dict[str, set[str]]:
+    """Every non-empty raw code of the sheet, separately by period.
+
+    This deliberately does *not* go through ``summarize``: a code in a cell
+    whose opposite-period cell is 留空 never forms a summary pair, but it is
+    still a code of this sheet and must have an effective mapping.
+    """
+    return {
+        "A": {code for row in grid_a.rows for code in row if code is not None},
+        "B": {code for row in grid_b.rows for code in row if code is not None},
+    }
+
+
 def summarize(
     grid_a: Grid, grid_b: Grid
 ) -> tuple[dict[tuple[str, str], int], int, int, int]:
@@ -149,6 +177,37 @@ def _write_pairs(
     )
 
 
+def _flatten(grid: Grid) -> list[str | None]:
+    return [code for row in grid.rows for code in row]
+
+
+def _write_sheet_cells(
+    conn: sqlite3.Connection,
+    sheet_id: int,
+    grid_a: Grid,
+    grid_b: Grid,
+    inventory: dict[str, set[str]],
+) -> None:
+    """Persist the aligned grids and the period code index atomically."""
+    conn.executemany(
+        "INSERT INTO sheet_cells (sheet_id, idx, code_a, code_b) VALUES (?, ?, ?, ?)",
+        (
+            (sheet_id, index, code_a, code_b)
+            for index, (code_a, code_b) in enumerate(
+                zip(_flatten(grid_a), _flatten(grid_b))
+            )
+        ),
+    )
+    conn.executemany(
+        "INSERT INTO sheet_codes (sheet_id, period, code) VALUES (?, ?, ?)",
+        sorted(
+            (sheet_id, period, code)
+            for period, codes in inventory.items()
+            for code in codes
+        ),
+    )
+
+
 def _load_mapping(conn: sqlite3.Connection) -> dict[tuple[str, str], str]:
     return {
         (row["period"], row["code"]): row["land_class"]
@@ -156,15 +215,18 @@ def _load_mapping(conn: sqlite3.Connection) -> dict[tuple[str, str], str]:
     }
 
 
-def _missing_mapping(
-    mapping: dict[tuple[str, str], str], pairs: dict[tuple[str, str], int]
+def _inventory_missing(
+    mapping: dict[tuple[str, str], str],
+    inventory: dict[str, set[str]],
+    label: str,
 ) -> list[str]:
     missing: list[str] = []
-    for period, index in (("A", 0), ("B", 1)):
-        codes = sorted({pair[index] for pair in pairs if pair[index] is not None})
-        absent = [code for code in codes if (period, code) not in mapping]
+    for period in PERIODS:
+        absent = sorted(
+            code for code in inventory[period] if (period, code) not in mapping
+        )
         if absent:
-            missing.append(f"{period}期代码 {', '.join(absent)} 尚无对照")
+            missing.append(f"{period}期代码 {', '.join(absent)} 尚无对照（{label}）")
     return missing
 
 
@@ -179,10 +241,9 @@ def _clean_name(value: str, field: str) -> str:
     return value
 
 
-def apply_sheet(
+def _prepare_sheet(
     township: str, name: str, data_a: bytes, data_b: bytes, max_cells: int
-) -> dict:
-    """Parse + validate + atomically replace one sheet's committed summary."""
+) -> tuple:
     township = _clean_name(township, "乡镇")
     name = _clean_name(name, "图幅名称")
     grid_a = parse_grid(data_a, "A期")
@@ -198,42 +259,122 @@ def apply_sheet(
     pairs, miss_a, miss_b, miss_both = summarize(grid_a, grid_b)
     checksum_a = hashlib.sha256(data_a).hexdigest()
     checksum_b = hashlib.sha256(data_b).hexdigest()
+    inventory = code_inventory(grid_a, grid_b)
+    return (
+        township,
+        name,
+        grid_a,
+        grid_b,
+        total,
+        pairs,
+        miss_a,
+        miss_b,
+        miss_both,
+        checksum_a,
+        checksum_b,
+        inventory,
+    )
+
+
+def _insert_sheet(
+    conn: sqlite3.Connection,
+    township: str,
+    name: str,
+    grid_a: Grid,
+    grid_b: Grid,
+    total: int,
+    pairs: dict[tuple[str, str], int],
+    miss_a: int,
+    miss_b: int,
+    miss_both: int,
+    checksum_a: str,
+    checksum_b: str,
+    inventory: dict[str, set[str]],
+) -> tuple[int, int, bool]:
+    """Insert/replace one sheet inside an open write transaction."""
+    township_id = _ensure_township(conn, township)
+    old = conn.execute(
+        "SELECT id FROM sheets WHERE township_id = ? AND name = ?",
+        (township_id, name),
+    ).fetchone()
+    if old is not None:
+        # Replace only this sheet; sibling sheets are untouched.  The child
+        # rows (summary_pairs, sheet_cells, sheet_codes) cascade on delete.
+        conn.execute("DELETE FROM sheets WHERE id = ?", (old["id"],))
+
+    sheet_id = conn.execute(
+        "INSERT INTO sheets (township_id, name, rows, cols, cells,"
+        " miss_a, miss_b, miss_both, checksum_a, checksum_b, checked_a,"
+        " checked_b, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1,"
+        " strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+        (
+            township_id,
+            name,
+            grid_a.nrows,
+            grid_a.ncols,
+            total,
+            miss_a,
+            miss_b,
+            miss_both,
+            checksum_a,
+            checksum_b,
+        ),
+    ).lastrowid
+    _write_pairs(conn, sheet_id, pairs)
+    _write_sheet_cells(conn, sheet_id, grid_a, grid_b, inventory)
+    return township_id, sheet_id, old is not None
+
+
+def apply_sheet(
+    township: str, name: str, data_a: bytes, data_b: bytes, max_cells: int
+) -> dict:
+    """Parse + validate + atomically replace one sheet's committed summary.
+
+    Validation uses ``code_inventory`` so a code with a 留空 opposite period
+    is checked too; the committed grids are stored for later 核对旧图.
+    """
+    prepared = _prepare_sheet(township, name, data_a, data_b, max_cells)
+    (
+        township,
+        name,
+        grid_a,
+        grid_b,
+        total,
+        pairs,
+        miss_a,
+        miss_b,
+        miss_both,
+        checksum_a,
+        checksum_b,
+        inventory,
+    ) = prepared
 
     with db.write_tx() as conn:
         mapping = _load_mapping(conn)
-        missing = _missing_mapping(mapping, pairs)
+        missing = _inventory_missing(
+            mapping, inventory, f"{township}/{name} 本次提交"
+        )
         if missing:
             raise ChangeRejected(
-                "缺少地类代码对照，本次变更未生效。", details=missing
+                "缺少同一期地类代码对照，本次变更未生效。", details=missing
             )
 
-        township_id = _ensure_township(conn, township)
-        old = conn.execute(
-            "SELECT id FROM sheets WHERE township_id = ? AND name = ?",
-            (township_id, name),
-        ).fetchone()
-        if old is not None:
-            # Replace only this sheet; sibling sheets are untouched.
-            conn.execute("DELETE FROM sheets WHERE id = ?", (old["id"],))
-
-        sheet_id = conn.execute(
-            "INSERT INTO sheets (township_id, name, rows, cols, cells,"
-            " miss_a, miss_b, miss_both, checksum_a, checksum_b, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
-            (
-                township_id,
-                name,
-                grid_a.nrows,
-                grid_a.ncols,
-                total,
-                miss_a,
-                miss_b,
-                miss_both,
-                checksum_a,
-                checksum_b,
-            ),
-        ).lastrowid
-        _write_pairs(conn, sheet_id, pairs)
+        township_id, sheet_id, replaced = _insert_sheet(
+            conn,
+            township,
+            name,
+            grid_a,
+            grid_b,
+            total,
+            pairs,
+            miss_a,
+            miss_b,
+            miss_both,
+            checksum_a,
+            checksum_b,
+            inventory,
+        )
         version = db.bump_version(conn)
         return {
             "township_id": township_id,
@@ -247,8 +388,90 @@ def apply_sheet(
             "miss_a": miss_a,
             "miss_b": miss_b,
             "miss_both": miss_both,
+            "codes_a": len(inventory["A"]),
+            "codes_b": len(inventory["B"]),
             "version": version,
-            "replaced": old is not None,
+            "replaced": replaced,
+        }
+
+
+def verify_sheet(
+    township_id: int, sheet_id: int, data_a: bytes, data_b: bytes, max_cells: int
+) -> dict:
+    """核对旧图: re-check an existing sheet against its archived committed copy.
+
+    The two uploaded files must hash-match the committed originals for this
+    exact sheet.  Every non-empty code in either period must have a mapping
+    now, including codes whose opposite cell is 留空.  Nothing about the
+    sheet's data changes on success; failure leaves everything untouched.
+    """
+    grid_a = parse_grid(data_a, "A期")
+    grid_b = parse_grid(data_b, "B期")
+    check_sizes(grid_a, grid_b)
+    total = grid_a.cells
+    if total > max_cells:
+        raise ChangeRejected(f"图幅共 {total} 格，超过单幅上限 {max_cells} 格。")
+
+    with db.write_tx() as conn:
+        row = conn.execute(
+            "SELECT s.id, s.name, s.township_id, s.checksum_a, s.checksum_b,"
+            " t.name AS township"
+            " FROM sheets s JOIN townships t ON t.id = s.township_id"
+            " WHERE s.id = ? AND s.township_id = ?",
+            (sheet_id, township_id),
+        ).fetchone()
+        if row is None:
+            raise ChangeRejected("图幅不存在或已被替换，请刷新后重试。")
+        label = f"{row['township']}/{row['name']}"
+
+        checksum_a = hashlib.sha256(data_a).hexdigest()
+        checksum_b = hashlib.sha256(data_b).hexdigest()
+        mismatched = []
+        if checksum_a != row["checksum_a"]:
+            mismatched.append("A期")
+        if checksum_b != row["checksum_b"]:
+            mismatched.append("B期")
+        if mismatched:
+            raise ChangeRejected(
+                f"上传文件与 {label} 核对生效时的入库原件不一致"
+                f"（{'、'.join(mismatched)}），本次核对未生效。"
+            )
+
+        # The checksum match above proves these are byte-for-byte the files
+        # that were committed for this sheet.  Their full code inventory —
+        # including codes whose opposite period is 留空 — is what must be
+        # mapped now.
+        inventory = code_inventory(grid_a, grid_b)
+        mapping = _load_mapping(conn)
+        missing = _inventory_missing(mapping, inventory, label)
+        if missing:
+            raise ChangeRejected(
+                "核对发现以下代码缺少同一期对照，本次核对未生效。",
+                details=missing,
+            )
+
+        archived = conn.execute(
+            "SELECT 1 FROM sheet_cells WHERE sheet_id = ? LIMIT 1", (sheet_id,)
+        ).fetchone()
+        if archived is None:
+            # Legacy sheet: the committed original was only kept as checksums
+            # and a summary.  The verified upload rebuilds the exact archive
+            # and the period code index without touching summary_pairs.
+            _write_sheet_cells(conn, sheet_id, grid_a, grid_b, inventory)
+
+        conn.execute(
+            "UPDATE sheets SET checked_a = 1, checked_b = 1 WHERE id = ?",
+            (sheet_id,),
+        )
+        version = db.bump_version(conn)
+        return {
+            "township_id": township_id,
+            "township": row["township"],
+            "name": row["name"],
+            "sheet_id": sheet_id,
+            "checked_a": True,
+            "checked_b": True,
+            "version": version,
         }
 
 
@@ -308,35 +531,89 @@ def parse_mapping_text(text: str) -> list[tuple[str, str, str | None]]:
     return entries
 
 
-def cover_gaps(conn: sqlite3.Connection) -> list[str]:
-    """Committed summary codes that no longer have an effective mapping."""
-    gaps: list[str] = []
-    for period, column in (("A", "code_a"), ("B", "code_b")):
+def _codes_in_use(
+    conn: sqlite3.Connection, codes: set[tuple[str, str]]
+) -> dict[tuple[str, str], set[str]]:
+    """For each (period, code), the committed sheets that use it.
+
+    ``sheet_codes`` covers exactly committed sheets.  Legacy sheets that were
+    committed before the index existed only have ``summary_pairs``; those
+    summary codes are unioned in so a legacy mapping still in use is never
+    deleted by mistake.
+    """
+    usage: dict[tuple[str, str], set[str]] = {key: set() for key in codes}
+    for period, code in sorted(codes):
+        code_column = "code_a" if period == "A" else "code_b"
         rows = conn.execute(
-            f"SELECT sp.{column} AS code, GROUP_CONCAT(DISTINCT s.name) AS sheets"
+            "SELECT t.name || '/' || s.name AS label"
+            " FROM sheet_codes sc"
+            " JOIN sheets s ON s.id = sc.sheet_id"
+            " JOIN townships t ON t.id = s.township_id"
+            " WHERE sc.period = ? AND sc.code = ?"
+            " UNION "
+            "SELECT t.name || '/' || s.name AS label"
             " FROM summary_pairs sp"
             " JOIN sheets s ON s.id = sp.sheet_id"
-            " LEFT JOIN mapping m ON m.period = ? AND m.code = sp." + column +
-            " WHERE m.code IS NULL"
-            f" GROUP BY sp.{column} ORDER BY sp.{column}",
-            (period,),
+            " JOIN townships t ON t.id = s.township_id"
+            f" WHERE sp.{code_column} = ?"
+            " ORDER BY label",
+            (period, code, code),
+        )
+        usage[(period, code)] = {row["label"] for row in rows}
+    return usage
+
+
+def _legacy_unverified(
+    conn: sqlite3.Connection, deleted: set[tuple[str, str]]
+) -> list[str]:
+    """Unchecked sheets for which a deleted code's period cannot be verified.
+
+    New sheets are always checked (indexed, both periods).  A legacy sheet
+    committed before per-period checking existed may have a code in one
+    period with the opposite period 留空 that never reached its summary; we
+    cannot prove that code is unused, so deleting a mapping for that period
+    refuses the batch and lists the township + sheet for re-checking.
+    """
+    details: list[str] = []
+    periods = sorted({period for period, _code in deleted})
+    for period in periods:
+        checked_column = "checked_a" if period == "A" else "checked_b"
+        code_column = "code_a" if period == "A" else "code_b"
+        rows = conn.execute(
+            "SELECT t.name || '/' || s.name AS label"
+            " FROM sheets s JOIN townships t ON t.id = s.township_id"
+            f" WHERE s.{checked_column} = 0"
+            " AND (EXISTS (SELECT 1 FROM sheet_cells c"
+            f"        WHERE c.sheet_id = s.id AND c.{code_column} IS NOT NULL)"
+            "      OR EXISTS (SELECT 1 FROM summary_pairs sp"
+            f"        WHERE sp.sheet_id = s.id))"
+            " ORDER BY label"
         )
         for row in rows:
-            gaps.append(f"{period}期代码 {row['code']}（图幅：{row['sheets']}）")
-    return gaps
+            details.append(f"{row['label']}：{period}期用码尚未核实")
+    return details
 
 
 def apply_mapping(text: str) -> dict:
-    """Apply a batch of mapping edits atomically, guarded by committed summaries."""
+    """Apply a batch of mapping edits atomically, guarded by committed sheets.
+
+    The check reads only the database: a deletion is allowed only if no
+    committed sheet still uses that code in that period.  Anything in use —
+    and any legacy sheet whose period was never checked — rejects the whole
+    batch and is reported by township + sheet name.
+    """
     entries = parse_mapping_text(text)
     with db.write_tx() as conn:
         changed = 0
+        deleted: set[tuple[str, str]] = set()
         for period, code, land_class in entries:
             if land_class is None:
                 result = conn.execute(
                     "DELETE FROM mapping WHERE period = ? AND code = ?",
                     (period, code),
                 )
+                if result.rowcount:
+                    deleted.add((period, code))
             else:
                 old = conn.execute(
                     "SELECT land_class FROM mapping WHERE period = ? AND code = ?",
@@ -353,11 +630,21 @@ def apply_mapping(text: str) -> dict:
         if changed == 0:
             version = db.get_version(conn)
             return {"changed": 0, "version": version}
-        gaps = cover_gaps(conn)
-        if gaps:
-            raise ChangeRejected(
-                "改对照后以下已入库代码失去对照，本次变更未生效。", details=gaps
-            )
+
+        if deleted:
+            usage = _codes_in_use(conn, deleted)
+            details: list[str] = []
+            for period, code in sorted(deleted):
+                for label in sorted(usage[(period, code)]):
+                    details.append(f"{label}：{period}期代码 {code} 仍在用")
+            details.extend(_legacy_unverified(conn, deleted))
+            if details:
+                raise ChangeRejected(
+                    "删对照未生效：以下已入库图幅仍使用该期代码或该期用码尚未核实，"
+                    "整批已退回。",
+                    details=details,
+                )
+
         version = db.bump_version(conn)
         return {"changed": changed, "version": version}
 
@@ -389,7 +676,8 @@ def transitions_for_township(township_id: int) -> dict | None:
             dict(row)
             for row in conn.execute(
                 "SELECT id, name, rows, cols, cells, miss_a, miss_b, miss_both,"
-                " updated_at FROM sheets WHERE township_id = ? ORDER BY name",
+                " checked_a, checked_b, updated_at FROM sheets"
+                " WHERE township_id = ? ORDER BY name",
                 (township_id,),
             )
         ]
@@ -489,11 +777,21 @@ def list_townships() -> dict:
             dict(row)
             for row in conn.execute(
                 "SELECT s.id, s.township_id, t.name AS township, s.name, s.rows,"
-                " s.cols, s.cells, s.miss_a, s.miss_b, s.miss_both, s.updated_at"
+                " s.cols, s.cells, s.miss_a, s.miss_b, s.miss_both, s.checked_a,"
+                " s.checked_b, s.updated_at"
                 " FROM sheets s JOIN townships t ON t.id = s.township_id"
                 " ORDER BY t.name, s.name"
             )
         ]
+        for sheet in sheet_list:
+            sheet["unchecked_periods"] = [
+                period
+                for period, checked in (
+                    ("A", sheet["checked_a"]),
+                    ("B", sheet["checked_b"]),
+                )
+                if not checked
+            ]
         mapping = [
             dict(row)
             for row in conn.execute(

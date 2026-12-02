@@ -74,6 +74,42 @@ def upload_sheet():
     return redirect(url_for("main.index", version=result["version"]))
 
 
+@bp.post("/verify")
+def verify_sheet():
+    """核对旧图: re-check a committed sheet against both archived originals."""
+    target = (request.form.get("sheet") or "").strip()
+    upload_a = request.files.get("file_a")
+    upload_b = request.files.get("file_b")
+    try:
+        try:
+            township_part, sheet_part = target.split("/", 1)
+            township_id, sheet_id = int(township_part), int(sheet_part)
+        except (ValueError, TypeError):
+            raise ChangeRejected("请选择要核对的乡镇与图幅。")
+        if upload_a is None or upload_b is None:
+            raise ChangeRejected("请同时选择该图幅 A 期和 B 期的入库原件。")
+        if not (upload_a.filename or "").strip():
+            raise ChangeRejected("请选择该图幅 A 期入库原件。")
+        if not (upload_b.filename or "").strip():
+            raise ChangeRejected("请选择该图幅 B 期入库原件。")
+        result = services.verify_sheet(
+            township_id,
+            sheet_id,
+            upload_a.read(),
+            upload_b.read(),
+            _max_cells(),
+        )
+    except ChangeRejected as exc:
+        return _dashboard_context(exc.message, exc.details, status=409)
+    flash(
+        f"图幅「{result['township']}/{result['name']}」核对通过："
+        "两期用码均有同一期对照，已记入核对留档，状态版本"
+        f" {result['version']}。",
+        "ok",
+    )
+    return redirect(url_for("main.index", version=result["version"]))
+
+
 @bp.post("/mapping")
 def edit_mapping():
     text = request.form.get("mapping_text", "")

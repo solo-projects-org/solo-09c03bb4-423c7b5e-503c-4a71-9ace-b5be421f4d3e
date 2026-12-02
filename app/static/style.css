@@ -32,6 +32,8 @@ td small { display: block; color: #68746a; font-size: .78rem; }
 .total-row th, .total-row td { font-weight: 600; background: #f0f3ed; }
 .scroll { overflow-x: auto; }
 code { background: #eef1ea; padding: .05rem .3rem; border-radius: 3px; }
+.warn { color: #a05a00; font-weight: 600; }
+.ok-text { color: #2f7d4f; }
 @media (prefers-color-scheme: dark) {
   body { background: #141915; color: #e6eae4; }
   .panel { background: #1c231e; border-color: #2d3830; }
